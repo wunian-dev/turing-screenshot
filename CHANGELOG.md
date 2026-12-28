@@ -15,4 +15,8 @@
 - 托盘常驻、关闭即隐藏到托盘、开机自启、保存 PNG、完成自动复制到剪贴板
 - 自绘顶栏与大图标、功能一览（折叠式快捷键说明）
 
+### 说明
+- 首次发布 v1.0.0
+- 安装包：**Turing-Screenshot-1.0.0-Setup.exe** ｜ 便携版：**Turing-Screenshot-1.0.0-Portable.exe**
+
 > 完整历史见 [Releases](https://github.com/wunian-dev/turing-screenshot/releases)。
