@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+src-tauri/target/
+
+# Local / IDE
+.vscode/
+.idea/
+*.log
+diag.txt
+tmp/
+
+# WorkBuddy workspace data
+.workbuddy/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local release archives (uploaded to GitHub Releases)
+release/

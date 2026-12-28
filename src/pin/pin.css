@@ -1,0 +1,197 @@
+html,
+body,
+#pin-root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pin-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  background: transparent;
+  font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+}
+
+/* 白底卡片：2px 纯黑外框描边（无蓝色识别框与手柄圆点） */
+.pin-card {
+  position: absolute;
+  background: #ffffff;
+  border: 2px solid #000000;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.pin-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  display: block;
+  pointer-events: none;
+}
+
+/* 批注画布层：叠在原图上方 */
+.pin-ann-canvas {
+  position: fixed;
+  left: 0;
+  top: 0;
+  display: block;
+  z-index: 10;
+  touch-action: none;
+}
+
+.pin-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: #bbb;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  font-size: 13px;
+}
+
+/* 三合一窗口（置顶/翻译/提取文字）外部功能条：描边与截屏功能条一致（1px var(--tb-border)），
+   阴影与截屏功能条同样为轻量外投影（钛空灰浅底不宜重阴影） */
+.toolbar-pin {
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  flex-wrap: wrap;
+  justify-content: center;
+  animation: none;
+  opacity: 1;
+  z-index: 70;
+  box-shadow: 0 2px 6px rgba(30, 40, 60, 0.16), 0 1px 2px rgba(30, 40, 60, 0.1), 0 1px 0 rgba(255, 255, 255, 0.55) inset;
+}
+
+.pin-root .tool-options {
+  max-width: calc(100vw - 16px);
+  min-width: min(240px, calc(100vw - 16px));
+}
+
+/* 右上角常驻明显的关闭按钮 */
+.pin-close-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  background: rgba(24, 25, 30, 0.86);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  z-index: 85;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+  transition: background 0.12s ease, transform 0.12s ease;
+}
+
+.pin-close-btn:hover {
+  background: #e5484d;
+  transform: scale(1.06);
+}
+
+.pin-close-btn:active {
+  transform: scale(0.96);
+}
+
+/* 图片直接框选文字层：透明字覆盖在 OCR 行位置，拖选时出现淡蓝选区高亮 */
+.pin-ocr-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+.pin-ocr-line {
+  position: absolute;
+  display: inline-block;
+  color: transparent;
+  background: transparent;
+  white-space: nowrap;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+  transform-origin: 0 50%;
+}
+
+.pin-ocr-line::selection {
+  background: rgba(10, 132, 255, 0.32);
+  color: transparent;
+}
+
+/* 卡片边缘与四角等比缩放隐形热区（不绘制可见圆点/框线） */
+.pin-rs {
+  position: absolute;
+  z-index: 30;
+  touch-action: none;
+}
+
+/* 表情面板：位置由 EmojiPanel 按「表情」按钮所在功能条上方/下方自动测量，不再强制停靠右上角 */
+.pin-root .emoji-panel {
+  max-width: calc(100vw - 28px);
+  z-index: 85;
+}
+
+/* 通知提示放在卡片上方内侧，避开外置功能条 */
+.pin-root .notice {
+  top: 14px;
+  bottom: auto;
+  left: 14px;
+  transform: none;
+  max-width: calc(100vw - 56px);
+  padding: 7px 11px;
+  font-size: 12px;
+  z-index: 95;
+  pointer-events: none;
+}
+
+/* 文字输入框在置顶窗内不越界 */
+.pin-root .text-editor {
+  max-width: calc(100vw - 16px);
+  min-width: min(180px, calc(100vw - 24px));
+}
+
+.pin-menu {
+  position: absolute;
+  right: 48px;
+  top: 8px;
+  background: rgba(24, 24, 28, 0.95);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  padding: 4px;
+  z-index: 90;
+}
+
+.pin-menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: #eee;
+  font-size: 13px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pin-menu button:hover {
+  background: rgba(255, 255, 255, 0.12);
+}

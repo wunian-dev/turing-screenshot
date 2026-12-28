@@ -1,0 +1,33 @@
+name: 功能建议
+description: 希望新增或改进的功能时使用
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题
+      placeholder: "例如：截图后想快速对比两张图..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: 影响范围
+      options:
+        - 截图覆盖窗 / 标注
+        - 置顶 / 翻译 / 提取文字窗口
+        - 主界面设置
+        - 托盘 / 快捷键 / 自启
+        - 其他
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 替代方案
+      description: 目前你是怎么绕过这个问题的
