@@ -1,6 +1,8 @@
+
 //! 交互式滚动截屏：GDI BitBlt 快速抓帧 + 停稳帧严格整数位移拼接（拒绝动画途中的 GPU 插值模糊帧）。
 use crate::types::WinRect;
 use image::RgbaImage;
+use std::collections::VecDeque;
 
 #[cfg(not(windows))]
 use crate::capture;
@@ -137,14 +139,29 @@ pub fn coarse_gray_diff(a: &RgbaImage, b: &RgbaImage) -> f64 {
     if n == 0 { 0.0 } else { total as f64 / n as f64 }
 }
 
-/// 增量拼接累加器（单向向下滚动优化）：仅处理停稳清晰帧，用当前帧头部与已拼长图末尾做
-/// RGB 像素重叠对齐，重叠行丢弃、只追加未拼过的新行；不依赖累加坐标，避免估算漂移造成重叠或漏行。
+/// 单向向下滚动的增量拼接器。
+///
+/// 清晰停稳帧优先与画布尾直接重叠对齐；直接对齐失败时，再利用最近采样帧建立整数位移链。
+/// 坐标只用于跨接与校验，最终每次追加仍以真实重叠像素为准，避免纯坐标累加造成漂移。
+/// 保留有限历史帧后，一次匹配失败不会永久锁死旧画布尾；真正无重叠的跳转则在下一次
+/// 停稳时重新锚定（未入镜的像素无法凭空恢复），之后仍可继续向下拼接。
+const RECENT_FRAME_LIMIT: usize = 16;
+const MATCH_ERROR_LIMIT: f64 = 20.0;
+
+struct TrackedFrame {
+    frame: RgbaImage,
+    /// 帧顶在当前画布文档坐标中的位置；重新锚定时以连续输出画布为新坐标系。
+    top: Option<usize>,
+    settled: bool,
+}
+
 pub struct StitchAccumulator {
     pub w: usize,
     pub h: usize,
     pub canvas: Vec<u8>,
     pub canvas_rows: usize,
     pub segments: u32,
+    recent: VecDeque<TrackedFrame>,
 }
 
 impl StitchAccumulator {
@@ -152,33 +169,72 @@ impl StitchAccumulator {
         let w = first.width() as usize;
         let h = first.height() as usize;
         let canvas = first.as_raw().clone();
+        let mut recent = VecDeque::with_capacity(RECENT_FRAME_LIMIT);
+        recent.push_back(TrackedFrame {
+            frame: first,
+            top: Some(0),
+            settled: true,
+        });
         Self {
             w,
             h,
             canvas,
             canvas_rows: h,
             segments: 1,
+            recent,
         }
     }
 
     /// 在行区间重叠处计算精确平均灰度误差：frame 前 [0, ov) 行 vs canvas 末尾 [c_start, c_start+ov) 行。
     fn overlap_err_exact(fg: &[u8], cg: &[u8], cols: usize, ov: usize, c_start: usize) -> f64 {
-        let mut tot = 0u64;
+        Self::overlap_err_sampled(fg, cg, cols, ov, c_start, ov)
+    }
+
+    /// 候选峰比较可按固定行数抽样；最终追加前的坐标校验仍调用上面的全行版本。
+    fn overlap_err_sampled(
+        fg: &[u8],
+        cg: &[u8],
+        cols: usize,
+        ov: usize,
+        c_start: usize,
+        sample_rows: usize,
+    ) -> f64 {
         let row_len = cols * 3;
-        for r in 0..ov {
+        let samples = sample_rows.min(ov);
+        if samples == 0 || row_len == 0 {
+            return f64::MAX;
+        }
+        let mut tot = 0u64;
+        for k in 0..samples {
+            let r = (k * ov) / samples;
             let fr = &fg[r * row_len..(r + 1) * row_len];
             let cr = &cg[(c_start + r) * row_len..(c_start + r + 1) * row_len];
             for i in 0..row_len {
                 tot += fr[i].abs_diff(cr[i]) as u64;
             }
         }
-        if ov * row_len == 0 { f64::MAX } else { tot as f64 / (ov * row_len) as f64 }
+        tot as f64 / (samples * row_len) as f64
     }
 
     /// 找出当前帧顶部 `ov` 行与画布末尾 `ov` 行精确重叠的 `ov`；找不到可靠重叠返回 None。
     /// 真实浏览器停稳帧受文字抗锯齿渲染相位影响，真重叠处的 RGB 均差通常在 3~6（不是 0），
     /// 因此以「误差上限 12 + 与次优峰的唯一性区分度」判定，避免把真重叠误拒后画布尾脱节卡死。
     fn find_overlap(&self, fg: &[u8], cg: &[u8], cols: usize, cg_rows: usize) -> Option<usize> {
+        self.find_overlap_impl(fg, cg, cols, cg_rows, false)
+    }
+
+    fn find_overlap_fast(&self, fg: &[u8], cg: &[u8], cols: usize, cg_rows: usize) -> Option<usize> {
+        self.find_overlap_impl(fg, cg, cols, cg_rows, true)
+    }
+
+    fn find_overlap_impl(
+        &self,
+        fg: &[u8],
+        cg: &[u8],
+        cols: usize,
+        cg_rows: usize,
+        fast: bool,
+    ) -> Option<usize> {
         if self.h < 48 || cg_rows < 48 {
             return None;
         }
@@ -188,7 +244,11 @@ impl StitchAccumulator {
             return None;
         }
 
-        let samples = 24usize;
+        let (samples, refine_radius, max_candidates, exact_rows) = if fast {
+            (10usize, 4usize, 12usize, 32usize)
+        } else {
+            (24usize, 12usize, 64usize, usize::MAX)
+        };
         let row_len = cols * 3;
         let mut coarse: Vec<(f64, usize)> = Vec::with_capacity(max_ov - min_ov + 1);
         for ov in min_ov..=max_ov {
@@ -205,18 +265,21 @@ impl StitchAccumulator {
             coarse.push((sum as f64 / (samples * row_len) as f64, ov));
         }
         let best_coarse = coarse.iter().map(|c| c.0).fold(f64::MAX, f64::min);
-        let best_coarse_ov = coarse.iter().min_by(|a, b| a.0.partial_cmp(&b.0).unwrap()).map(|c| c.1)?;
+        let best_coarse_ov = coarse
+            .iter()
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|c| c.1)?;
 
         let mut cand: Vec<usize> = Vec::new();
-        let lo = best_coarse_ov.saturating_sub(12).max(min_ov);
-        let hi = (best_coarse_ov + 12).min(max_ov);
+        let lo = best_coarse_ov.saturating_sub(refine_radius).max(min_ov);
+        let hi = (best_coarse_ov + refine_radius).min(max_ov);
         for ov in lo..=hi {
             cand.push(ov);
         }
         let mut sorted_coarse = coarse.clone();
         sorted_coarse.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         for &(ce, ov) in &sorted_coarse {
-            if ce > best_coarse * 4.0 + 8.0 || cand.len() >= 64 {
+            if ce > best_coarse * 4.0 + 8.0 || cand.len() >= max_candidates {
                 break;
             }
             if cand.iter().all(|&p| p.abs_diff(ov) >= 6) {
@@ -226,11 +289,16 @@ impl StitchAccumulator {
 
         let mut exact: Vec<(f64, usize)> = cand
             .iter()
-            .map(|&ov| (Self::overlap_err_exact(fg, cg, cols, ov, cg_rows - ov), ov))
+            .map(|&ov| {
+                (
+                    Self::overlap_err_sampled(fg, cg, cols, ov, cg_rows - ov, exact_rows),
+                    ov,
+                )
+            })
             .collect();
         exact.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(b.1.cmp(&a.1)));
         let (best_err, best_ov) = exact[0];
-        if best_err > 20.0 {
+        if best_err > MATCH_ERROR_LIMIT {
             return None;
         }
         if best_err >= 6.0 {
@@ -246,33 +314,221 @@ impl StitchAccumulator {
         Some(best_ov)
     }
 
-    pub fn push(&mut self, frame: &RgbaImage, settled: bool) -> bool {
-        if !settled || frame.width() as usize != self.w || frame.height() as usize != self.h || self.canvas_rows >= MAX_LONG_ROWS {
+    /// 校验跟踪坐标对应的画布重叠区；跟踪链只能提供候选位置，不能绕过像素校验。
+    fn predicted_overlap_err(&self, fg: &[u8], top: usize, cols: usize, step_x: usize) -> Option<f64> {
+        if top >= self.canvas_rows {
+            return None;
+        }
+        let rows = (self.canvas_rows - top).min(self.h);
+        if rows == 0 {
+            return None;
+        }
+        let cg = rgb_rows(&self.canvas, self.w * 4, top, rows, cols, step_x);
+        Some(Self::overlap_err_exact(fg, &cg, cols, rows, 0))
+    }
+
+    /// 直接锚定失败时，从最近帧向回寻找一条单向位移链。优先使用离当前最近的已知坐标，
+    /// 但候选坐标若与现有画布重叠，必须通过完整重叠区误差校验才会被采用。
+    fn track_from_recent(
+        &self,
+        fg: &[u8],
+        cols: usize,
+        step_x: usize,
+        settled: bool,
+    ) -> (Option<usize>, bool) {
+        let mut repeated_unanchored = false;
+        for prev in self.recent.iter().rev().take(6) {
+            let pg = rgb_rows(prev.frame.as_raw(), self.w * 4, 0, self.h, cols, step_x);
+            let ov = if settled {
+                self.find_overlap(fg, &pg, cols, self.h)
+            } else {
+                self.find_overlap_fast(fg, &pg, cols, self.h)
+            };
+            let Some(ov) = ov else {
+                continue;
+            };
+            if prev.top.is_none() {
+                if settled && prev.settled && ov >= self.h {
+                    repeated_unanchored = true;
+                }
+                continue;
+            }
+            let prev_top = prev.top.unwrap_or(0);
+            let top = prev_top + (self.h - ov);
+            if top < self.canvas_rows && top + self.h > self.canvas_rows {
+                // 相邻帧已经由 find_overlap 验证过足够重叠；这里即便与旧画布只剩几行，
+                // 也可用小重叠做二次校验，不能再用画布搜索的 min_ov 门限误杀合法帧。
+                if self
+                    .predicted_overlap_err(fg, top, cols, step_x)
+                    .map(|err| err > MATCH_ERROR_LIMIT)
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+            }
+            return (Some(top), repeated_unanchored);
+        }
+        (None, repeated_unanchored)
+    }
+
+    /// 把一帧拼到指定文档位置。只追加画布尚未覆盖的行，重叠部分必须与原图一致。
+    fn append_frame_at(&mut self, frame: &RgbaImage, top: usize) -> bool {
+        if top > self.canvas_rows || top + self.h <= self.canvas_rows || self.canvas_rows >= MAX_LONG_ROWS {
             return false;
         }
-        // 不维护任何「上次输入帧」去重状态：未滚动或已覆盖的帧自然得到 ov == h，在下方 ov >= self.h 安全忽略，
-        // 绝不会因为前一帧匹配失败更新了参照而把后续同位置停稳帧误吞。
+        let start = self.canvas_rows - top;
+        if start >= self.h {
+            return false;
+        }
         let step_x = (self.w / 128).max(1);
         let cols = self.w / step_x;
-        let cg_rows = self.canvas_rows.min((self.h * 3).max(600)).min(1800);
-        if cg_rows < self.h / 3 {
+        if start > 0 {
+            let fg = rgb_rows(frame.as_raw(), self.w * 4, 0, self.h, cols, step_x);
+            if self
+                .predicted_overlap_err(&fg, top, cols, step_x)
+                .map(|err| err > MATCH_ERROR_LIMIT)
+                .unwrap_or(true)
+            {
+                return false;
+            }
+        }
+        let add_rows = (self.h - start).min(MAX_LONG_ROWS - self.canvas_rows);
+        if add_rows == 0 {
             return false;
         }
         let row_bytes = self.w * 4;
-        let fg = rgb_rows(frame.as_raw(), row_bytes, 0, self.h, cols, step_x);
-        let cg = rgb_rows(&self.canvas, row_bytes, self.canvas_rows - cg_rows, cg_rows, cols, step_x);
-
-        let Some(ov) = self.find_overlap(&fg, &cg, cols, cg_rows) else {
-            return false;
-        };
-        if ov >= self.h {
-            return false;
-        }
-        let add_rows = self.h - ov;
-        self.canvas.extend_from_slice(&frame.as_raw()[ov * row_bytes..self.h * row_bytes]);
+        self.canvas
+            .extend_from_slice(&frame.as_raw()[start * row_bytes..(start + add_rows) * row_bytes]);
         self.canvas_rows += add_rows;
         self.segments += 1;
         true
+    }
+
+    /// 停稳帧与画布尾之间存在缺口时，优先用历史中仍能覆盖缺口末端的帧逐级补桥。
+    /// 没有任何帧能覆盖缺口，说明这些像素从未入镜；此时重锚当前清晰帧，保证后续可继续。
+    /// 返回 (是否追加过像素, 当前帧可信坐标, 是否重置历史坐标)。
+    fn commit_settled(&mut self, frame: &RgbaImage, top: usize) -> (bool, Option<usize>, bool) {
+        let mut appended = false;
+        let mut rejected_bridges = Vec::new();
+        while top > self.canvas_rows && self.canvas_rows < MAX_LONG_ROWS {
+            let bridge = self
+                .recent
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, sample)| {
+                    let sample_top = sample.top?;
+                    if sample_top < top
+                        && sample_top <= self.canvas_rows
+                        && sample_top + self.h > self.canvas_rows
+                        && !rejected_bridges.contains(&idx)
+                    {
+                        Some((idx, sample_top, sample.settled))
+                    } else {
+                        None
+                    }
+                })
+                // 清晰帧优先；同为清晰/途中帧时选离缺口末端最近者，减少需补入的途中像素。
+                .max_by_key(|&(_, sample_top, settled)| (settled, sample_top));
+            if let Some((idx, bridge_top, _)) = bridge {
+                let bridge_frame = self.recent[idx].frame.clone();
+                if self.append_frame_at(&bridge_frame, bridge_top) {
+                    appended = true;
+                } else {
+                    rejected_bridges.push(idx);
+                }
+                continue;
+            }
+
+            let rebased_top = self.canvas_rows;
+            let ok = self.append_frame_at(frame, rebased_top);
+            return (ok || appended, ok.then_some(rebased_top), true);
+        }
+
+        if top + self.h <= self.canvas_rows {
+            return (appended, Some(top), false);
+        }
+        if self.append_frame_at(frame, top) {
+            (true, Some(top), false)
+        } else {
+            // 校验失败的位置不能继续向后传播，否则一个误差会污染后续整条位移链。
+            (appended, None, false)
+        }
+    }
+
+    pub fn push(&mut self, frame: &RgbaImage, settled: bool) -> bool {
+        if frame.width() as usize != self.w || frame.height() as usize != self.h || self.canvas_rows >= MAX_LONG_ROWS {
+            return false;
+        }
+        let step_x = (self.w / 128).max(1);
+        let cols = self.w / step_x;
+        let fg = rgb_rows(frame.as_raw(), self.w * 4, 0, self.h, cols, step_x);
+
+        let unchanged_top = self.recent.back().and_then(|prev| {
+            if prev.top.is_some() && coarse_gray_diff(&prev.frame, frame) == 0.0 {
+                prev.top
+            } else {
+                None
+            }
+        });
+
+        // 第一优先级：清晰帧直接与长图末尾重叠，修正任何跟踪累计误差。
+        let direct_top = if let Some(top) = unchanged_top {
+            Some(top)
+        } else if settled {
+            let cg_rows = self.canvas_rows.min((self.h * 3).max(600)).min(1800);
+            if cg_rows >= self.h / 3 {
+                let cg = rgb_rows(
+                    &self.canvas,
+                    self.w * 4,
+                    self.canvas_rows - cg_rows,
+                    cg_rows,
+                    cols,
+                    step_x,
+                );
+                self.find_overlap(&fg, &cg, cols, cg_rows).map(|ov| self.canvas_rows - ov)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (tracked_top, repeated_unanchored) = if direct_top.is_none() {
+            self.track_from_recent(&fg, cols, step_x, settled)
+        } else {
+            (None, false)
+        };
+        let mut current_top = direct_top.or(tracked_top);
+        let mut reset_history = false;
+        let mut appended = false;
+
+        if settled {
+            if let Some(top) = current_top {
+                let (did_append, trusted_top, reset) = self.commit_settled(frame, top);
+                appended = did_append;
+                current_top = trusted_top;
+                reset_history = reset;
+            } else if repeated_unanchored {
+                // 同一新位置已连续两次停稳，仍无法连接任何历史像素：不再无限等待旧画布尾。
+                let rebased_top = self.canvas_rows;
+                appended = self.append_frame_at(frame, rebased_top);
+                current_top = appended.then_some(rebased_top);
+                reset_history = appended;
+            }
+        }
+
+        if reset_history {
+            self.recent.clear();
+        }
+        self.recent.push_back(TrackedFrame {
+            frame: frame.clone(),
+            top: current_top,
+            settled,
+        });
+        while self.recent.len() > RECENT_FRAME_LIMIT {
+            self.recent.pop_front();
+        }
+        appended
     }
 
     /// 生成实时缩略预览（适应给定像素框等比缩放），输出 (tw, th, RGBA)。
@@ -523,5 +779,98 @@ mod tests {
             acc.push(&pattern_frame(&doc, pos, h, 300), true);
         }
         assert!(acc.canvas_rows > 3000, "page-down stitching froze: {}", acc.canvas_rows);
+    }
+
+    /// 超过一屏的真实跳跃没有任何像素可供数学上补全，但收到重复停稳帧后必须重新锚定，
+    /// 后续同方向滚动仍应继续追加，而不是永远拿新画面去匹配早已不可能重叠的旧画布尾。
+    #[test]
+    fn nonoverlapping_jump_reanchors_and_later_frames_keep_stitching() {
+        let doc = make_doc(8000, 260);
+        let h = 300usize;
+        let mut acc = StitchAccumulator::new(pattern_frame(&doc, 0, h, 260));
+        assert!(!acc.push(&pattern_frame(&doc, 450, h, 260), true));
+        assert!(acc.push(&pattern_frame(&doc, 450, h, 260), true), "second settled frame must reanchor");
+        for pos in [500usize, 550, 600] {
+            assert!(acc.push(&pattern_frame(&doc, pos as i32, h, 260), true), "recovery froze at {pos}");
+        }
+        assert_eq!(acc.canvas_rows, 750); // 首屏 300 + 重锚帧 300 + 三次各 50 新行
+        let tail = pattern_frame(&doc, 600, h, 260);
+        let row_bytes = 260 * 4;
+        assert_eq!(&acc.canvas[(acc.canvas_rows - h) * row_bytes..], tail.as_raw());
+    }
+
+    /// 快速平滑滚动时，最终停稳帧可能已与旧画布尾完全脱节；途中帧虽然不能直接作为
+    /// 首选清晰图，但可用于定位，并在没有其它清晰像素时补齐通路，避免整段之后永久停拼。
+    #[test]
+    fn unsettled_frame_chain_bridges_a_gap_larger_than_one_viewport() {
+        let doc = make_doc(8000, 280);
+        let h = 300usize;
+        let mut acc = StitchAccumulator::new(pattern_frame(&doc, 0, h, 280));
+        for pos in [100usize, 200, 300] {
+            assert!(!acc.push(&pattern_frame(&doc, pos as i32, h, 280), false));
+        }
+        assert!(acc.push(&pattern_frame(&doc, 400, h, 280), true));
+        assert_eq!(acc.canvas_rows, h + 400);
+        let want = pattern_frame(&doc, 0, h + 400, 280);
+        assert_eq!(acc.canvas, want.as_raw().to_vec(), "bridge contains missing or overlapping rows");
+    }
+
+    /// 长会话压力回归：多轮位移本身超过一屏，但途中采样间隔小于一屏。
+    /// 最终整个输出必须和原文档逐像素相同，不能只检查“高度有增长”而放过错拼。
+    #[test]
+    fn long_unidirectional_session_with_repeated_large_bursts_stays_pixel_exact() {
+        let doc = make_doc(24000, 240);
+        let h = 420usize;
+        let start = 500usize;
+        let mut pos = start;
+        let mut acc = StitchAccumulator::new(pattern_frame(&doc, start as i32, h, 240));
+        let moves = [
+            37usize, 910, 240, 680, 125, 800, 410, 20, 730, 515, 940, 260, 605, 45, 850, 360,
+        ];
+        for (round, distance) in moves.into_iter().enumerate() {
+            let target = pos + distance;
+            while pos < target {
+                pos += (target - pos).min(210);
+                let settled = pos == target;
+                let frame = pattern_frame(&doc, pos as i32, h, 240);
+                let added = acc.push(&frame, settled);
+                assert_eq!(added, settled, "round {round}, sampled position {pos}");
+            }
+            // 真机停稳后会连续采到多张相同画面；重复帧不能再次追加，也不能破坏后续参照。
+            assert!(!acc.push(&pattern_frame(&doc, pos as i32, h, 240), true));
+            assert_eq!(acc.canvas_rows, h + pos - start, "height drift after round {round}");
+        }
+        let want = pattern_frame(&doc, start as i32, acc.canvas_rows, 240);
+        assert_eq!(acc.canvas, want.as_raw().to_vec(), "long-session pixels differ from source document");
+    }
+
+    /// 跨接链同样要容忍真实浏览器停稳/动画帧的抗锯齿与渲染相位噪声。
+    #[test]
+    fn noisy_unsettled_chain_still_bridges_without_rebasing() {
+        let doc = make_doc(6000, 260);
+        let h = 300usize;
+        let jittered = |pos: usize, seed: usize| -> RgbaImage {
+            let mut out = pattern_frame(&doc, pos as i32, h, 260);
+            for (i, px) in out.as_mut().chunks_exact_mut(4).enumerate() {
+                let d = ((i * 13 + seed * 17) % 11) as i32 - 5;
+                for c in 0..3 {
+                    px[c] = (px[c] as i32 + d).clamp(0, 255) as u8;
+                }
+            }
+            out
+        };
+        let mut acc = StitchAccumulator::new(jittered(0, 1));
+        for (i, pos) in [90usize, 180, 270].into_iter().enumerate() {
+            assert!(!acc.push(&jittered(pos, i + 2), false));
+        }
+        let final_frame = jittered(360, 5);
+        assert!(acc.push(&final_frame, true), "noisy tracking chain failed to bridge");
+        assert_eq!(acc.canvas_rows, h + 360, "noise caused a gap rebase or wrong overlap");
+        let row_bytes = 260 * 4;
+        assert_eq!(
+            &acc.canvas[(acc.canvas_rows - 90) * row_bytes..],
+            &final_frame.as_raw()[210 * row_bytes..],
+            "final clear rows were not appended at the tracked position"
+        );
     }
 }
