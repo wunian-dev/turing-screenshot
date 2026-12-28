@@ -1,5 +1,5 @@
 name: 功能建议
-description: 希望新增或改进的功能时使用
+description: 提出新功能或体验改进想法
 title: "[Feature] "
 labels: ["enhancement"]
 body:
@@ -7,13 +7,14 @@ body:
     id: problem
     attributes:
       label: 想解决什么问题
-      placeholder: "例如：截图后想快速对比两张图..."
+      description: 描述使用场景与当前不便之处
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: 期望方案
+      label: 期望的方案
+      description: 可以给出交互方式、输出效果或参考示例
     validations:
       required: true
   - type: dropdown
@@ -21,13 +22,13 @@ body:
     attributes:
       label: 影响范围
       options:
-        - 截图覆盖窗 / 标注
-        - 置顶 / 翻译 / 提取文字窗口
-        - 主界面设置
-        - 托盘 / 快捷键 / 自启
+        - 核心功能
+        - 界面与交互
+        - 兼容性
         - 其他
+    validations:
+      required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: 替代方案
-      description: 目前你是怎么绕过这个问题的
+      label: 替代方案或补充上下文
