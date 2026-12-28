@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
-  - name: 问答与讨论
+  - name: 使用问答与想法交流
     url: https://github.com/wunian-dev/turing-screenshot/discussions
-    about: 使用问题与想法交流请到 Discussions
-  - name: 私密安全报告
+    about: 使用问题、经验分享与功能讨论请到 Discussions
+  - name: 安全漏洞报告
     url: https://github.com/wunian-dev/turing-screenshot/security/advisories/new
-    about: 安全漏洞请通过私密通道提交，勿公开披露
+    about: 请勿公开披露未修复漏洞，使用私密安全报告
