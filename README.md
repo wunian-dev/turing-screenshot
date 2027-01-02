@@ -32,8 +32,8 @@
 
 | 产物 | 说明 |
 |---|---|
-| `Turing-Screenshot-1.0.0-Setup.exe` | NSIS 安装版：写入开始菜单与「应用和功能」，可在设置里卸载 |
-| `Turing-Screenshot-1.0.0-Portable.exe` | 便携版：解压即用，不写注册表，删除目录即卸载 |
+| `Turing-Screenshot-1.1.0-Setup.exe` | NSIS 安装版：写入开始菜单与「应用和功能」，可在设置里卸载 |
+| `Turing-Screenshot-1.1.0-Portable.exe` | 便携版：解压即用，不写注册表，删除目录即卸载 |
 
 两个产物来自同一构建、同一版本号，功能完全一致。
 

@@ -1706,11 +1706,12 @@ fn force_show_window(win: &WebviewWindow) {
     let _ = win.unminimize();
     #[cfg(windows)]
     {
-        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE, SW_SHOWNORMAL};
+        use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL};
         if let Ok(hwnd) = win.hwnd() {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                let _ = SetForegroundWindow(hwnd);
             }
         }
     }
@@ -1887,6 +1888,21 @@ pub fn run() {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let capture_start_minimized = start_minimized;
     let app = tauri::Builder::default()
+        // 单实例插件最先注册：第二实例在初始化全局热键/托盘/配置前退出，绝不抢占第一实例的全局快捷键
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // 开机自启（--minimized）重复拉起时静默退出新实例，不弹主窗打扰用户
+            if args.iter().any(|a| a == "--minimized") {
+                return;
+            }
+            // 正在截图（覆盖层可见或截图会话进行中）时绝不弹主窗打断截图
+            if overlay_is_visible(app) || app.state::<AppState>().capture_active.load(Ordering::SeqCst) {
+                if let Some(ov) = app.get_webview_window("overlay") {
+                    let _ = ov.set_focus();
+                }
+                return;
+            }
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
